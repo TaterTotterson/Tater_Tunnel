@@ -16,7 +16,9 @@ Caddy exposes only:
 - `POST /api/claim` for one-time Home Agent pairing.
 
 The claim requires the current pairing code and a valid Home Agent WireGuard
-public key. Repeated bad codes are rate limited in the VPS Agent. A successful
+public key. Repeated bad codes are rate limited per client address in the VPS
+Agent, including when requests arrive through Caddy. Failure counters survive
+VPS Agent restarts. A successful
 claim disables pairing and returns the VPS public key, private management
 address, and a random management token.
 
@@ -51,6 +53,11 @@ The Home Agent accepts the dashboard and all APIs only from loopback, even when
 bound to a LAN address. Accepted hosts are explicit loopback addresses and
 `localhost`; resolving an arbitrary domain to loopback does not grant access.
 Browser API calls require an eight-hour HttpOnly, SameSite=Strict session.
+The first session also requires a mode-`0600` dashboard key owned by the local
+Home Agent user. The macOS app passes it in a URL fragment, which the dashboard
+removes before making requests. Linux installs can print a dashboard
+link from the Home Agent command. A process running as the same local OS user
+can still read that key.
 Mutations also require the matching Origin and session CSRF header. Health and
 menu-bar traffic endpoints expose only status and counters. Static files are
 limited to approved UI assets; state, code, dotfiles, and symlinks are excluded.
@@ -86,6 +93,10 @@ stored in VPS Agent job history.
 
 Container app settings use a short-lived mode-`0600` JSON file under `/run`.
 Only fixed, version-pinned images and generated Compose definitions are used.
+After pulling an image, the installed Compose file records its resolved digest
+so a tag change cannot silently swap the image during a service restart.
+Forgejo generates its first administrator password inside the container. The
+VPS Agent returns it once to the dashboard and removes it from job history.
 Raw web ports bind to loopback and `10.88.0.1`; public mode adds only a Caddy
 HTTPS hostname. Application databases are not published to the host network.
 The security audit verifies file modes, Caddy routes, UFW rules, and Docker port
@@ -109,7 +120,8 @@ only `10.88.0.2`.
 Each home forwarding listener accepts only approved device source addresses
 whose selected service list includes that listener. The optional all-services
 mode also includes future home services. Existing devices without a policy
-retain all-services mode. New devices default to an empty selection. Revocation
+keep access to current services as an explicit selection. New devices default
+to an empty selection. Revocation
 and permission changes close active TCP connections as well as updating future
 access. These policies do not replace login within VPS-hosted applications.
 
@@ -126,6 +138,8 @@ alter VPS history; it is not a remote tamper-proof audit ledger.
 
 The Home Agent creates one raw TCP or UDP listener per approved service on
 `10.88.0.2:30000-30999`. Each listener has exactly one configured local target.
+Hostname targets are resolved and pinned when the route is saved so DNS changes
+cannot redirect subsequent connections. Edit the route if its address changes.
 No HTTP proxy, path rewriting, public hostname, or application credential is
 created by Tater Tunnel.
 

@@ -158,7 +158,9 @@ function bindEvents() {
 
 async function boot() {
   try {
-    csrfToken = (await requestApi("/api/session")).csrfToken;
+    const dashboardKey = new URLSearchParams(window.location.hash.slice(1)).get("dashboard-key");
+    if (dashboardKey) window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    csrfToken = (await requestApi("/api/session", { headers: dashboardKey ? { "X-Tater-Dashboard-Key": dashboardKey } : {} })).csrfToken;
     state = normalizeState(await requestApi("/api/state"));
   } catch (error) {
     connectionError = `Home Agent API is not available: ${error.message}`;
@@ -321,7 +323,7 @@ function renderApps() {
     const detail = app.id === "znc"
       ? `<span>Networks</span><strong>${app.settings?.networkCount || 0}</strong>`
       : `<span>Storage</span><strong>${formatBytes(app.storage?.usedBytes)}</strong>`;
-    row.innerHTML = `<div class="app-mark ${meta.className}">${escapeHtml(meta.mark)}</div><div class="app-description"><div><h2>${escapeHtml(app.name)}</h2><span class="state-badge ${app.service?.active ? "is-good" : ""}">${appStatus(app)}</span></div><p>${escapeHtml(meta.description)}</p><div class="endpoint-preview"><span>LINK</span>${endpoints || "<code>Configure to create managed links</code>"}</div></div><div class="app-facts"><span>Version</span><strong>${escapeHtml(app.version || "Not installed")}</strong>${detail}</div>`;
+    row.innerHTML = `<div class="app-mark ${meta.className}">${escapeHtml(meta.mark)}</div><div class="app-description"><div><h2>${escapeHtml(app.name)}</h2><span class="state-badge ${appHealthy(app) ? "is-good" : ""}">${escapeHtml(appStatus(app))}</span></div><p>${escapeHtml(meta.description)}</p><div class="endpoint-preview"><span>LINK</span>${endpoints || "<code>Configure to create managed links</code>"}</div></div><div class="app-facts"><span>Version</span><strong>${escapeHtml(app.version || "Not installed")}</strong>${detail}</div>`;
     const actions = document.createElement("div");
     actions.className = "app-row-actions";
     if (app.installed && !app.service?.active) {
@@ -351,7 +353,7 @@ function renderOverviewApps(apps) {
     const meta = APP_META[app.id] || { mark: app.name.charAt(0), className: "", subtitle: "Managed app" };
     const row = document.createElement("article");
     row.className = "service-row";
-    row.innerHTML = `<div class="app-mark ${meta.className}">${escapeHtml(meta.mark)}</div><div class="service-main"><strong>${escapeHtml(app.name)}</strong><span>${escapeHtml(meta.subtitle)}</span></div><span class="state-badge ${app.service?.active ? "is-good" : ""}">${appStatus(app)}</span><div class="service-meta"><strong>${escapeHtml(app.version || "-")}</strong><span>version</span></div>`;
+    row.innerHTML = `<div class="app-mark ${meta.className}">${escapeHtml(meta.mark)}</div><div class="service-main"><strong>${escapeHtml(app.name)}</strong><span>${escapeHtml(meta.subtitle)}</span></div><span class="state-badge ${appHealthy(app) ? "is-good" : ""}">${appStatus(app)}</span><div class="service-meta"><strong>${escapeHtml(app.version || "-")}</strong><span>version</span></div>`;
     const button = document.createElement("button");
     button.className = "row-button";
     button.type = "button";
@@ -548,15 +550,20 @@ function openAppDialog(appId) {
 }
 
 function appStatus(app) {
+  if (app.settings?.provisioning === "failed") return `Setup failed: ${app.settings.failedStage || "check job"}`;
+  if (app.service?.active && app.service?.ready === false) return "Not responding";
+  if (app.id === "forgejo" && app.service?.active && app.settings?.hasAdmin === false) return "Setup incomplete";
   if (app.service?.active) return "Running";
   if (app.installed) return app.service?.enabled === false ? "Disabled" : "Stopped";
   return app.retainedData ? "Data kept" : "Available";
 }
 
+function appHealthy(app) { return Boolean(app.service?.active) && app.service?.ready !== false; }
+
 function fillSftpgoForm(app) {
   const settings = app.settings || {};
   elements.sftpgoRuntimeBadge.textContent = appStatus(app);
-  elements.sftpgoRuntimeBadge.className = `state-badge ${app.service?.active ? "is-good" : ""}`;
+  elements.sftpgoRuntimeBadge.className = `state-badge ${appHealthy(app) ? "is-good" : ""}`;
   elements.sftpgoStorage.value = settings.maxStorageGb || 20;
   elements.sftpAccess.value = settings.sftpAccess || "private";
   elements.ftpAccess.value = settings.ftpAccess || "disabled";
@@ -573,7 +580,7 @@ function fillSftpgoForm(app) {
 function fillZncForm(app) {
   const settings = app.settings || {};
   elements.zncRuntimeBadge.textContent = appStatus(app);
-  elements.zncRuntimeBadge.className = `state-badge ${app.service?.active ? "is-good" : ""}`;
+  elements.zncRuntimeBadge.className = `state-badge ${appHealthy(app) ? "is-good" : ""}`;
   elements.zncUser.value = settings.user || control?.system?.suggestedUser || "";
   elements.zncDataDir.value = settings.dataDir || (elements.zncUser.value ? `/home/${elements.zncUser.value}/.znc` : "");
   elements.zncIrcPort.value = settings.ircPort || 6697;
@@ -586,7 +593,7 @@ function fillZncForm(app) {
 
 function setRuntimeBadge(badge, app) {
   badge.textContent = appStatus(app);
-  badge.className = `state-badge ${app.service?.active ? "is-good" : ""}`;
+  badge.className = `state-badge ${appHealthy(app) ? "is-good" : ""}`;
 }
 
 function fillContainerAppForm(app) {
@@ -675,7 +682,7 @@ function syncConditionalFields() {
   const forgejoNeedsAdmin = currentApp === "forgejo" && !getApp("forgejo")?.settings?.hasAdmin;
   elements.forgejoAdminUser.required = forgejoNeedsAdmin;
   elements.forgejoAdminEmail.required = forgejoNeedsAdmin;
-  elements.forgejoAdminPassword.required = forgejoNeedsAdmin;
+  elements.forgejoAdminPassword.required = false;
   const matrixNeedsAdmin = currentApp === "matrix" && !getApp("matrix")?.settings?.hasAdmin;
   elements.matrixServerName.required = currentApp === "matrix";
   elements.matrixAdminUser.required = matrixNeedsAdmin;
@@ -720,7 +727,6 @@ async function saveAppChanges(event) {
       adminUser: elements.forgejoAdminUser.value.trim(),
       adminEmail: elements.forgejoAdminEmail.value.trim()
     };
-    if (!app.settings?.hasAdmin) settings.adminPassword = elements.forgejoAdminPassword.value;
     if (settings.sshAccess === "public") {
       if (!window.confirm("Open Forgejo SSH on TCP 2222 to the public internet? Password login inside Forgejo remains disabled unless you configure it separately.")) return;
       settings.confirmPublicSsh = true;
@@ -744,7 +750,7 @@ async function saveAppChanges(event) {
     settings.confirmPublicExposure = true;
   }
   try {
-    await runJob("configure-app", { app: currentApp, settings }, `Configuring ${app.name}`);
+    const result = await runJob("configure-app", { app: currentApp, settings }, `Configuring ${app.name}`);
     elements.cloudflareToken.value = "";
     elements.zncAdminPassword.value = "";
     elements.ntfyAdminPassword.value = "";
@@ -753,9 +759,45 @@ async function saveAppChanges(event) {
     await refreshControl(true);
     closeAppDialog();
     showToast(`${app.name} is ready.`);
+    if (result.oneTimeSecret) showOneTimePassword(result.oneTimeSecret);
   } catch (error) {
     showToast(error.message, true);
   }
+}
+
+function showOneTimePassword(password) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "app-dialog one-time-password-dialog";
+  const title = document.createElement("h2");
+  title.textContent = "Forgejo administrator password";
+  const message = document.createElement("p");
+  message.textContent = "Copy this password now. It is shown once and Forgejo will ask you to change it at first login.";
+  const value = document.createElement("code");
+  value.textContent = password;
+  const actions = document.createElement("div");
+  actions.className = "dialog-actions";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "button button-primary";
+  copy.textContent = "Copy password";
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(password);
+      showToast("Password copied.");
+    } catch {
+      showToast("Select and copy the password shown above.", true);
+    }
+  });
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "button button-secondary";
+  close.textContent = "Done";
+  close.addEventListener("click", () => dialog.close());
+  actions.append(copy, close);
+  dialog.append(title, message, value, actions);
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 async function disableCurrentApp() {
@@ -965,7 +1007,7 @@ function normalizeState(payload) {
 }
 
 async function requestApi(path, options = {}) {
-  const request = { method: options.method || "GET", headers: { Accept: "application/json" } };
+  const request = { method: options.method || "GET", headers: { Accept: "application/json", ...(options.headers || {}) } };
   if (options.body !== undefined) {
     request.headers["Content-Type"] = "application/json";
     request.body = JSON.stringify(options.body);

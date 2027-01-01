@@ -171,7 +171,7 @@ class AccessForwardManager:
     def _start_locked(self, name: str, route: dict[str, Any]) -> None:
         protocol = str(route.get("protocol") or "tcp").lower()
         access_port = int(route["accessPort"])
-        target = (str(route["targetHost"]), int(route["targetPort"]))
+        target = (str(route["targetAddress"]), int(route["targetPort"]))
         server_type: type[socketserver.BaseServer]
         handler_type: type[socketserver.BaseRequestHandler]
         if protocol == "udp":
@@ -214,6 +214,7 @@ class AccessForwardManager:
             str(route.get("protocol") or "tcp").lower(),
             int(route.get("accessPort") or 0),
             str(route.get("targetHost") or ""),
+            str(route.get("targetAddress") or ""),
             int(route.get("targetPort") or 0),
             tuple(sorted(route.get("allowedSources") or [])),
         )

@@ -222,6 +222,11 @@ main { width: min(1440px, 100%); margin: 0 auto; padding: 30px 32px 60px; }
 
 .app-dialog { width: min(840px, calc(100% - 28px)); max-height: min(900px, calc(100vh - 32px)); padding: 0; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--text); background: var(--surface-2); box-shadow: 0 30px 90px rgba(0,0,0,.65); }
 .app-dialog::backdrop { background: rgba(0,0,0,.66); backdrop-filter: blur(4px); }
+.one-time-password-dialog { width: min(560px, calc(100% - 28px)); padding: 24px; }
+.one-time-password-dialog h2 { margin: 0 0 12px; }
+.one-time-password-dialog p { color: var(--muted); line-height: 1.5; }
+.one-time-password-dialog code { display: block; padding: 14px; overflow-wrap: anywhere; background: var(--field); }
+.one-time-password-dialog .dialog-actions { margin: 20px -24px -24px; }
 .app-dialog form { position: relative; max-height: min(900px, calc(100vh - 32px)); overflow: auto; padding: 24px 24px 0; }
 .dialog-close { position: absolute; top: 14px; right: 14px; width: 32px; height: 32px; border-radius: 5px; color: var(--muted); background: var(--surface-3); font-size: 1.2rem; }
 .dialog-head { display: grid; grid-template-columns: 44px minmax(0,1fr); gap: 13px; padding-right: 40px; }

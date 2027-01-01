@@ -81,6 +81,9 @@ sudo python3 -B -m tater_tunnel.home_agent \
   --wireguard-backend system
 ```
 
+In another terminal, run `sudo python3 -B -m tater_tunnel.home_agent --print-dashboard-url`
+and open the printed link. Treat that link as a dashboard credential.
+
 #### Docker On Linux
 
 The image includes the Home Agent, Python runtime, `wireguard-tools`, and
@@ -100,10 +103,11 @@ docker run -d \
   -e TATER_TUNNEL_WIREGUARD_BACKEND=system \
   -v tater-tunnel-state:/data \
   -v tater-tunnel-config:/config \
-  ghcr.io/tatertotterson/tater-tunnel:latest home
+  ghcr.io/tatertotterson/tater-tunnel:0.5.5 home
 ```
 
-Then open `http://127.0.0.1:4173` on the Linux host.
+Run `docker exec tater-tunnel-home python -B -m tater_tunnel.home_agent --state-file /data/home-agent.json --print-dashboard-url`
+and open the printed link on the Linux host. Treat the link as a dashboard credential.
 
 For a headless Home Agent, forward the dashboard over SSH and open the same
 localhost URL on your computer:
@@ -125,6 +129,7 @@ Common commands:
 docker logs -f tater-tunnel-home
 
 # Update a Compose installation
+git pull --ff-only
 docker compose pull
 docker compose up -d
 
@@ -133,7 +138,8 @@ docker stop tater-tunnel-home
 docker start tater-tunnel-home
 ```
 
-For a direct `docker run` installation, update by pulling the newest image,
+For a direct `docker run` installation, choose the next release tag in the
+command above, pull that image,
 removing the old container, and running the command above again. The named
 `tater-tunnel-state` and `tater-tunnel-config` volumes preserve the setup.
 
@@ -145,8 +151,8 @@ Docker host, not Docker Desktop on macOS or Windows.
 
 ### 3. Pair The Home Agent
 
-Open [http://127.0.0.1:4173](http://127.0.0.1:4173), then enter the VPS HTTPS
-URL and one-time pairing code.
+Open the dashboard link from the macOS menu app or the Linux command above,
+then enter the VPS HTTPS URL and one-time pairing code.
 
 Pairing creates the Home Agent peer at `10.88.0.2`. After the claim, management
 moves inside WireGuard and the public pairing endpoint closes.
@@ -160,7 +166,8 @@ moves inside WireGuard and the public pairing endpoint closes.
 
 Use **Access** beside a device to change its home service permissions. New
 devices default to selected services. **All current and future services** is
-an explicit broader option. Existing devices retain their previous access.
+an explicit broader option. Existing devices with no saved policy keep access
+to services that already existed when the Home Agent updates.
 Permission changes and revocation close existing forwarded connections.
 These controls cover forwarded home services; VPS-hosted apps retain their own
 WireGuard exposure and application login policies.

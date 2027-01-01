@@ -24,6 +24,7 @@ jobs:
           set -euo pipefail
           python3 -c 'import os; from tater_tunnel import __version__; assert os.environ["RELEASE_TAG"] == "v" + __version__'
           python3 -m compileall -q tater_tunnel scripts/manage_vps_app.py scripts/verify_release.py
+          python3 -m unittest discover -s tests -q
           for script in scripts/*.sh; do bash -n "$script"; done
           node --check app.js
       - name: Build and sign VPS archive

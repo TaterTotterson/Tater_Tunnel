@@ -95,4 +95,9 @@ class ConfigStore:
         for device in merged.get("devices", []):
             if isinstance(device, dict):
                 device.pop("token", None)
+                if not isinstance(device.get("access"), dict):
+                    device["access"] = {
+                        "mode": "selected",
+                        "services": sorted(merged.get("accessRoutes") or {}),
+                    }
         return merged

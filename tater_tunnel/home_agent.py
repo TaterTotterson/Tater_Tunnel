@@ -7,7 +7,10 @@ import functools
 import ipaddress
 import json
 import mimetypes
+import os
 import re
+import secrets
+import stat
 import socket
 import threading
 import traceback
@@ -16,7 +19,6 @@ import urllib.request
 import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
-from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -354,11 +356,12 @@ class HomeAgentService:
 
         name = normalize_route_name(payload.get("name"))
         target_host = normalize_access_host(payload.get("host") or payload.get("targetHost"))
+        target_address = resolve_access_address(target_host)
         target_port = normalize_access_port(payload.get("port") or payload.get("targetPort"), "Local port")
         protocol = str(payload.get("protocol") or "tcp").strip().lower()
         if protocol not in {"tcp", "udp"}:
             raise AgentError(HTTPStatus.BAD_REQUEST, "Protocol must be TCP or UDP")
-        if is_local_admin_target(target_host, target_port, self.admin_port):
+        if is_local_admin_target(target_address, target_port, self.admin_port):
             raise AgentError(HTTPStatus.BAD_REQUEST, "The Home Agent control panel cannot be shared")
 
         routes = deepcopy(state.get("accessRoutes") or {})
@@ -380,6 +383,7 @@ class HomeAgentService:
         routes[name] = {
             "name": name,
             "targetHost": target_host,
+            "targetAddress": target_address,
             "targetPort": target_port,
             "accessAddress": ACCESS_BIND_ADDRESS,
             "accessPort": access_port,
@@ -435,11 +439,14 @@ class HomeAgentService:
             if allowed.network.prefixlen != 32 or ipaddress.ip_address(address) not in TUNNEL_NETWORK or not 10 <= int(address.split(".")[-1]) <= 249:
                 continue
             authorized[address] = access
-        result = {
-            str(name): deepcopy(route)
-            for name, route in routes.items()
-            if isinstance(route, dict)
-        }
+        result = {}
+        for name, route in routes.items():
+            if not isinstance(route, dict):
+                continue
+            address = str(route.get("targetAddress") or "")
+            if not address or is_local_admin_target(address, int(route.get("targetPort") or 0), self.admin_port):
+                continue
+            result[str(name)] = deepcopy(route)
         for name, route in result.items():
             route["allowedSources"] = [
                 address for address, access in authorized.items()
@@ -601,6 +608,12 @@ class HomeAgentService:
 
     def _restore_wireguard_state(self) -> None:
         state = self.store.load()
+        for route in (state.get("accessRoutes") or {}).values():
+            if isinstance(route, dict) and not route.get("targetAddress"):
+                try:
+                    route["targetAddress"] = resolve_access_address(str(route.get("targetHost") or ""))
+                except AgentError:
+                    continue
         try:
             if state.get("paired"):
                 validate_claim_response({"management": state.get("management"), "vpsWireGuard": (state.get("vpsAgent") or {}).get("wireguard")})
@@ -765,9 +778,36 @@ class VpsAgentClient:
             raise AgentError(HTTPStatus.BAD_GATEWAY, f"VPS Agent is not reachable: {error}") from error
 
 
+def load_dashboard_key(path: Path) -> str:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        try:
+            with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+                handle.write(secrets.token_urlsafe(32) + "\n")
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "r", encoding="ascii") as handle:
+        metadata = os.fstat(handle.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            raise RuntimeError("Dashboard key must be a regular file owned by the Home Agent user")
+        os.fchmod(handle.fileno(), 0o600)
+        key = handle.read().strip()
+    if len(key) < 40:
+        raise RuntimeError("Dashboard key is invalid")
+    return key
+
+
 class HomeAgentServer(BoundedRequests, ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], static_root: Path, service: HomeAgentService):
         self._forward_stop = threading.Event()
+        self.dashboard_key = load_dashboard_key(service.store.path.parent / "dashboard-key")
         super().__init__(server_address, HomeAgentHandler)
         self.static_root = static_root
         self.service = service
@@ -816,6 +856,10 @@ class HomeAgentHandler(BaseHTTPRequestHandler):
             csrf = self.server.browser_sessions.validate(self.headers.get("Cookie"))
             cookie = None
             if not csrf:
+                supplied = self.headers.get("X-Tater-Dashboard-Key", "")
+                if not secrets.compare_digest(supplied, self.server.dashboard_key):
+                    self._send_error(HTTPStatus.UNAUTHORIZED, "Open the dashboard from the Tater Tunnel menu app")
+                    return
                 token, csrf = self.server.browser_sessions.create()
                 cookie = f"tater_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800"
             self._send_json({"csrfToken": csrf}, cookie=cookie)
@@ -1124,6 +1168,24 @@ def normalize_access_host(value: Any) -> str:
     return host
 
 
+def resolve_access_address(host: str) -> str:
+    if host.lower() == "localhost":
+        return "127.0.0.1"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            addresses = socket.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        except OSError as error:
+            raise AgentError(HTTPStatus.BAD_REQUEST, "Local hostname did not resolve") from error
+        if not addresses:
+            raise AgentError(HTTPStatus.BAD_REQUEST, "Local hostname did not resolve")
+        address = ipaddress.ip_address(addresses[0][4][0])
+    if address.is_unspecified or address.is_multicast:
+        raise AgentError(HTTPStatus.BAD_REQUEST, "Local target address is invalid")
+    return str(address)
+
+
 def normalize_access_port(value: Any, label: str, access: bool = False) -> int:
     try:
         port = int(str(value or ""))
@@ -1136,16 +1198,7 @@ def normalize_access_port(value: Any, label: str, access: bool = False) -> int:
 
 
 def is_local_admin_target(host: str, port: int, admin_port: int) -> bool:
-    if port != admin_port:
-        return False
-    normalized = host.lower()
-    if normalized in {"localhost", "0.0.0.0", "::", "::1"}:
-        return True
-    try:
-        addresses = {str(ipaddress.ip_address(normalized))}
-    except ValueError:
-        addresses = set(resolve_host_addresses(normalized))
-    return bool(addresses & set(local_interface_addresses()))
+    return port == admin_port
 
 
 def test_access_target(route: dict[str, Any]) -> dict[str, Any]:
@@ -1158,7 +1211,7 @@ def test_access_target(route: dict[str, Any]) -> dict[str, Any]:
             "checkedAt": checked_at,
         }
     try:
-        with socket.create_connection((str(route["targetHost"]), int(route["targetPort"])), timeout=3):
+        with socket.create_connection((str(route["targetAddress"]), int(route["targetPort"])), timeout=3):
             pass
     except OSError as error:
         return {"ok": False, "status": 0, "message": str(error), "checkedAt": checked_at}
@@ -1188,35 +1241,6 @@ def is_allowed_home_agent_host(value: str) -> bool:
     except ValueError:
         return False
     return address.is_loopback
-
-
-@lru_cache(maxsize=64)
-def resolve_host_addresses(host: str) -> frozenset[str]:
-    addresses: set[str] = set()
-    try:
-        for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
-            addresses.add(str(ipaddress.ip_address(info[4][0])))
-    except (OSError, ValueError):
-        pass
-    return frozenset(addresses)
-
-
-@lru_cache(maxsize=1)
-def local_interface_addresses() -> frozenset[str]:
-    addresses = {"127.0.0.1", "::1", "0.0.0.0", "::"}
-    for host in {socket.gethostname(), socket.getfqdn(), "localhost"}:
-        addresses.update(resolve_host_addresses(host))
-    for family, probe in (
-        (socket.AF_INET, ("192.0.2.1", 9)),
-        (socket.AF_INET6, ("2001:db8::1", 9, 0, 0)),
-    ):
-        try:
-            with socket.socket(family, socket.SOCK_DGRAM) as probe_socket:
-                probe_socket.connect(probe)
-                addresses.add(str(ipaddress.ip_address(probe_socket.getsockname()[0])))
-        except (OSError, ValueError):
-            pass
-    return frozenset(addresses)
 
 
 def bootstrap_url_for(value: str) -> str:
@@ -1262,7 +1286,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wireguard-backend", choices=["config", "wg", "system"], default="config")
     parser.add_argument("--wireguard-config", default=WIREGUARD_CONFIG_PATH, type=Path)
     parser.add_argument("--wireguard-interface", default="tater-home")
+    parser.add_argument("--print-dashboard-url", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.print_dashboard_url:
+        key = load_dashboard_key(args.state_file.parent / "dashboard-key")
+        print(f"http://127.0.0.1:{args.port}/#dashboard-key={key}")
+        return 0
 
     server = build_server(
         args.host,

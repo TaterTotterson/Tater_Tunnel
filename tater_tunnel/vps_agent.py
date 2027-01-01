@@ -111,6 +111,7 @@ def default_vps_state(pairing_code: str | None = None) -> dict[str, Any]:
             "wireguard": None,
         },
         "homeAgent": None,
+        "pairingFailures": {},
         "runtime": None,
         "peers": [],
     }
@@ -288,6 +289,10 @@ class VpsControlJobs:
     def get(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = deepcopy(self._jobs.get(job_id))
+            if job and isinstance(job.get("result"), dict):
+                stored = self._jobs[job_id].get("result")
+                if isinstance(stored, dict):
+                    stored.pop("oneTimeSecret", None)
         if not job:
             raise VpsAgentError(HTTPStatus.NOT_FOUND, "Control job was not found")
         return job
@@ -309,6 +314,10 @@ class VpsControlJobs:
             )
         else:
             self._update(job_id, status="complete", result=redact_submitted_secrets(result, payload), finishedAt=utc_now())
+            if isinstance(result, dict) and result.get("oneTimeSecret"):
+                timer = threading.Timer(600, self._forget_one_time_secret, args=(job_id,))
+                timer.daemon = True
+                timer.start()
         finally:
             payload.clear()
 
@@ -316,6 +325,12 @@ class VpsControlJobs:
         with self._lock:
             if job_id in self._jobs:
                 self._jobs[job_id].update(changes)
+
+    def _forget_one_time_secret(self, job_id: str) -> None:
+        with self._lock:
+            result = self._jobs.get(job_id, {}).get("result")
+            if isinstance(result, dict):
+                result.pop("oneTimeSecret", None)
 
     def _trim_history(self) -> None:
         while len(self._jobs) > CONTROL_JOB_HISTORY_LIMIT:
@@ -348,8 +363,6 @@ class VpsAgentService:
         )
         self.management_port = management_port
         self.control_jobs = control_jobs or VpsControlJobs(ControlHelperClient())
-        self._pairing_failures: dict[str, list[float]] = {}
-        self._pairing_failure_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self.history = SecurityHistory(self.store.path.parent / "vps-security-events.json")
         self._diagnostics_lock = threading.Lock()
@@ -483,6 +496,7 @@ class VpsAgentService:
                 raise VpsAgentError(HTTPStatus.CONFLICT, "Pairing code expired. Reopen pairing on the VPS for a fresh code.")
             raise VpsAgentError(HTTPStatus.CONFLICT, "Pairing mode is disabled")
         self._check_pairing_rate_limit(remote_address)
+        state = self.store.load()
         if not secrets.compare_digest(code, str(state["pairing"]["code"])):
             self._record_pairing_failure(remote_address)
             raise VpsAgentError(HTTPStatus.FORBIDDEN, "Pairing code is not valid")
@@ -509,7 +523,7 @@ class VpsAgentService:
             "publicKey": public_key,
             "allowedIp": "10.88.0.2/32",
         }
-        self._clear_pairing_failures(remote_address)
+        state.get("pairingFailures", {}).pop(str(remote_address or "unknown"), None)
         self._apply_wireguard(state)
         saved = self.store.save(state)
         self.history.record("pairing.completed")
@@ -610,29 +624,32 @@ class VpsAgentService:
 
     def _check_pairing_rate_limit(self, remote_address: str) -> None:
         address = str(remote_address or "unknown")
-        now = time.monotonic()
-        with self._pairing_failure_lock:
-            for tracked, attempts in list(self._pairing_failures.items()):
-                recent = [attempt for attempt in attempts if now - attempt < PAIRING_FAILURE_WINDOW_SECONDS]
-                if recent:
-                    self._pairing_failures[tracked] = recent
-                else:
-                    self._pairing_failures.pop(tracked, None)
-            while address not in self._pairing_failures and len(self._pairing_failures) >= MAX_TRACKED_PAIRING_ADDRESSES:
-                self._pairing_failures.pop(next(iter(self._pairing_failures)))
-            recent = self._pairing_failures.get(address, [])
-            self._pairing_failures[address] = recent
-            if len(recent) >= PAIRING_FAILURE_LIMIT:
-                raise VpsAgentError(HTTPStatus.TOO_MANY_REQUESTS, "Too many pairing attempts; try again later")
+        state = self.store.load()
+        now = time.time()
+        failures = state.get("pairingFailures") or {}
+        failures = {
+            tracked: recent
+            for tracked, attempts in failures.items()
+            if (recent := [value for value in attempts if isinstance(value, (int, float)) and 0 <= now - value < PAIRING_FAILURE_WINDOW_SECONDS])
+        }
+        if len(failures) > MAX_TRACKED_PAIRING_ADDRESSES:
+            failures = dict(list(failures.items())[-MAX_TRACKED_PAIRING_ADDRESSES:])
+        if failures != state.get("pairingFailures"):
+            state["pairingFailures"] = failures
+            self.store.save(state)
+        if len(failures.get(address, [])) >= PAIRING_FAILURE_LIMIT:
+            raise VpsAgentError(HTTPStatus.TOO_MANY_REQUESTS, "Too many pairing attempts; try again later")
 
     def _record_pairing_failure(self, remote_address: str) -> None:
-        with self._pairing_failure_lock:
-            self._pairing_failures.setdefault(str(remote_address or "unknown"), []).append(time.monotonic())
+        state = self.store.load()
+        failures = state.get("pairingFailures") or {}
+        address = str(remote_address or "unknown")
+        if address not in failures and len(failures) >= MAX_TRACKED_PAIRING_ADDRESSES:
+            failures.pop(next(iter(failures)))
+        failures.setdefault(address, []).append(time.time())
+        state["pairingFailures"] = failures
+        self.store.save(state)
         self.history.record("pairing.failed", outcome="failed")
-
-    def _clear_pairing_failures(self, remote_address: str) -> None:
-        with self._pairing_failure_lock:
-            self._pairing_failures.pop(str(remote_address or "unknown"), None)
 
     def _apply_wireguard(self, state: dict[str, Any]) -> None:
         try:
@@ -647,6 +664,7 @@ class VpsAgentService:
 
     def _public_state(self, state: dict[str, Any]) -> dict[str, Any]:
         public = deepcopy(state)
+        public.pop("pairingFailures", None)
         wireguard = public.get("interface", {}).get("wireguard")
         if isinstance(wireguard, dict):
             wireguard.pop("privateKey", None)
@@ -730,7 +748,7 @@ class VpsAgentHandler(BaseHTTPRequestHandler):
                 self._require_management()
             payload = self._read_json()
             if path == "/api/claim":
-                self._send_json(self.server.service.claim(payload, self.client_address[0]))
+                self._send_json(self.server.service.claim(payload, self._pairing_client_address()))
             elif path == "/api/peers":
                 self._send_json(self.server.service.add_peer(payload), HTTPStatus.CREATED)
             elif path == "/api/reset":
@@ -803,6 +821,25 @@ class VpsAgentHandler(BaseHTTPRequestHandler):
         self.server.service.require_management_client(
             self.headers.get("X-Tater-Management-Token", ""), self.client_address[0]
         )
+
+    def _pairing_client_address(self) -> str:
+        socket_address = str(self.client_address[0])
+        try:
+            loopback = ipaddress.ip_address(socket_address).is_loopback
+        except ValueError:
+            return socket_address
+        if not loopback:
+            return socket_address
+        # Caddy sanitizes incoming X-Forwarded-For by default. Only trust it
+        # when the socket peer is the local reverse proxy.
+        values = self.headers.get_all("X-Forwarded-For", [])
+        if len(values) == 1:
+            candidate = values[0].split(",", 1)[0].strip()
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                pass
+        return socket_address
 
     def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps(payload, sort_keys=True).encode("utf-8")

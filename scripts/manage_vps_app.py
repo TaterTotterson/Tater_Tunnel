@@ -300,6 +300,32 @@ def prepare_uptime_data(state_dir: Path) -> Path:
     return data_dir
 
 
+def prepare_forgejo_data(state_dir: Path) -> Path:
+    data_dir = state_dir / "data"
+    if state_dir.is_symlink() or data_dir.is_symlink():
+        raise ManagedAppError("Forgejo storage must not be a symlink")
+    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    device = data_dir.stat().st_dev
+    # Forgejo's container runs its application as UID/GID 1000. Repair a
+    # partial installation without following symlinks or crossing mounts.
+    for _directory, directories, files, descriptor in os.fwalk(data_dir, follow_symlinks=False):
+        if os.fstat(descriptor).st_dev != device:
+            raise ManagedAppError("Unmount external Forgejo storage before repairing ownership")
+        for name in directories + files:
+            try:
+                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                if stat.S_ISLNK(entry.st_mode):
+                    continue
+                if entry.st_dev != device:
+                    raise ManagedAppError("Unmount external Forgejo storage before repairing ownership")
+                os.chown(name, 1000, 1000, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+        os.fchown(descriptor, 1000, 1000)
+    data_dir.chmod(0o700)
+    return data_dir
+
+
 def build_uptime(
     request: dict[str, Any], existing: dict[str, Any], config_dir: Path, state_dir: Path
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -399,10 +425,7 @@ def build_forgejo(
     admin_user = normalize_username(request.get("adminUser") or existing.get("adminUser"))
     admin_email = normalize_email(request.get("adminEmail") or existing.get("adminEmail"))
     has_admin = bool(existing.get("hasAdmin"))
-    if not has_admin:
-        require_password(request.get("adminPassword"))
-    data_dir = state_dir / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = prepare_forgejo_data(state_dir)
     root_url = f"https://{domain}/" if access == "public" else f"http://{WIREGUARD_ADDRESS}:{definition['port']}/"
     ssh_domain = domain if ssh_access == "public" else WIREGUARD_ADDRESS
     ports = private_ports(definition["port"], definition["containerPort"])
@@ -722,26 +745,29 @@ def wait_for_http(url: str, timeout: int = 180) -> None:
     raise ManagedAppError(f"App did not become ready at {url}: {last_error}")
 
 
-def post_install(app: str, request: dict[str, Any], settings: dict[str, Any]) -> None:
+def post_install(app: str, request: dict[str, Any], settings: dict[str, Any]) -> str:
     definition = APP_DEFINITIONS[app]
     health_path = "/_matrix/client/versions" if app == "matrix" else "/"
     wait_for_http(f"http://127.0.0.1:{definition['port']}{health_path}")
     if app == "uptime-kuma":
         settings["setupComplete"] = uptime_has_admin(app_paths(app)[1])
     elif app == "forgejo" and not settings.get("hasAdmin"):
-        password = require_password(request.get("adminPassword"))
-        run(
+        completed = run(
             [
                 "docker", "exec", "--user", "git", definition["container"],
                 "forgejo", "admin", "user", "create",
                 "--username", settings["adminUser"],
-                "--password", password,
+                "--random-password", "--random-password-length", "32",
                 "--email", settings["adminEmail"],
-                "--admin", "--must-change-password=false",
+                "--admin", "--must-change-password=true",
             ],
             timeout=120,
         )
         settings["hasAdmin"] = True
+        match = re.search(r"generated random password is ['\"]([^'\"\s]+)['\"]", completed.stdout, re.IGNORECASE)
+        if not match:
+            raise ManagedAppError("Forgejo created an administrator, but did not return its initial password; use the Forgejo CLI to reset it")
+        return match.group(1)
     elif app == "matrix" and not settings.get("hasAdmin"):
         password = require_password(request.get("adminPassword"))
         run(
@@ -754,10 +780,30 @@ def post_install(app: str, request: dict[str, Any], settings: dict[str, Any]) ->
             timeout=120,
         )
         settings["hasAdmin"] = True
+    return ""
 
 
 def compose(app: str, compose_path: Path, *arguments: str) -> None:
     run([*compose_prefix(), "-p", f"tater-{app}", "-f", str(compose_path), *arguments])
+
+
+def pin_compose_images(compose_config: dict[str, Any]) -> None:
+    for service in compose_config.get("services", {}).values():
+        image = str(service.get("image") or "")
+        if not image:
+            continue
+        completed = run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image], timeout=30)
+        try:
+            digests = json.loads(completed.stdout)
+        except json.JSONDecodeError as error:
+            raise ManagedAppError(f"Docker did not return a digest for {image}") from error
+        selected = next(
+            (value for value in digests if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}", value)),
+            "",
+        ) if isinstance(digests, list) else ""
+        if not selected:
+            raise ManagedAppError(f"Docker did not return a verified digest for {image}")
+        service["image"] = selected
 
 
 def enable_app_service(app: str, compose_path: Path) -> None:
@@ -796,17 +842,40 @@ def configure(app: str, settings_file: Path) -> None:
     compose_config, saved = BUILDERS[app](request, existing, config_dir, state_dir)
     saved["installed"] = True
     saved["enabled"] = True
+    saved["provisioning"] = "in-progress"
+    saved.pop("failedStage", None)
     atomic_write(compose_path, json.dumps(compose_config, indent=2) + "\n")
     # Preserve generated database credentials even when startup needs a retry.
     atomic_write(saved_path, json.dumps(saved, indent=2) + "\n")
-    compose(app, compose_path, "pull")
-    compose(app, compose_path, "up", "-d", "--remove-orphans")
-    post_install(app, request, saved)
+    stage = "image download"
+    try:
+        compose(app, compose_path, "pull")
+        stage = "image digest verification"
+        pin_compose_images(compose_config)
+        atomic_write(compose_path, json.dumps(compose_config, indent=2) + "\n")
+        stage = "container start"
+        compose(app, compose_path, "up", "-d", "--remove-orphans")
+        stage = "web readiness"
+        health_path = "/_matrix/client/versions" if app == "matrix" else "/"
+        wait_for_http(f"http://127.0.0.1:{APP_DEFINITIONS[app]['port']}{health_path}")
+        stage = "private firewall"
+        apply_firewall(app, saved)
+        stage = "HTTPS route"
+        apply_caddy(app, saved)
+        stage = "boot service"
+        enable_app_service(app, compose_path)
+        stage = "administrator setup"
+        initial_password = post_install(app, request, saved)
+    except ManagedAppError:
+        saved["provisioning"] = "failed"
+        saved["failedStage"] = stage
+        atomic_write(saved_path, json.dumps(saved, indent=2) + "\n")
+        raise
+    saved["provisioning"] = "complete"
     atomic_write(saved_path, json.dumps(saved, indent=2) + "\n")
-    apply_firewall(app, saved)
-    apply_caddy(app, saved)
-    enable_app_service(app, compose_path)
     print(f"{APP_DEFINITIONS[app]['name']} is installed and running.")
+    if initial_password:
+        print(f"FORGEJO_INITIAL_PASSWORD={initial_password}")
 
 
 def validate_app_directory(path: Path, parent: Path) -> None:
@@ -840,6 +909,8 @@ def action(app: str, requested_action: str, *, delete_data: bool = False) -> Non
             validate_app_directory(path, parent)
     if app == "uptime-kuma" and requested_action in {"start", "restart"}:
         prepare_uptime_data(STATE_ROOT / app)
+    if app == "forgejo" and requested_action in {"start", "restart"}:
+        prepare_forgejo_data(STATE_ROOT / app)
     if requested_action == "start":
         enable_app_service(app, compose_path)
         compose(app, compose_path, "up", "-d")

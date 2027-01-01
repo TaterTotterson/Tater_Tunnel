@@ -1,6 +1,6 @@
 services:
   home-agent:
-    image: ghcr.io/tatertotterson/tater-tunnel:latest
+    image: ghcr.io/tatertotterson/tater-tunnel:0.5.5
     container_name: tater-tunnel-home
     restart: unless-stopped
     cap_add:

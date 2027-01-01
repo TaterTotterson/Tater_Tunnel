@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import platform
@@ -501,12 +502,21 @@ class ControlHelperService:
         finally:
             normalized.clear()
             temporary.unlink(missing_ok=True)
-        return {
+        initial_password = ""
+        if app == "forgejo":
+            match = re.search(r"(?m)^FORGEJO_INITIAL_PASSWORD=([^\r\n]+)$", output)
+            if match:
+                initial_password = match.group(1)
+                output = output.replace(match.group(0), "Forgejo administrator password delivered once to the dashboard")
+        result = {
             "status": "ok",
             "app": app,
             "output": output,
             "snapshot": managed_container_app_snapshot(app),
         }
+        if initial_password:
+            result["oneTimeSecret"] = initial_password
+        return result
 
     def _script(self, name: str) -> Path:
         path = (self.install_dir / "scripts" / name).resolve()
@@ -860,8 +870,10 @@ def managed_container_app_snapshot(app: str) -> dict[str, Any]:
     settings_path = MANAGED_APP_CONFIG_ROOT / app / "settings.json"
     settings = read_json_file(settings_path)
     installed = bool(settings) and settings.get("installed", True) is True
-    active = docker_container_running(str(definition["container"])) if installed else False
+    runtime = docker_container_state(str(definition["container"])) if installed else {}
+    active = bool(runtime.get("running")) and not bool(runtime.get("restarting"))
     port = int(settings.get("port") or definition["port"])
+    ready = active and managed_http_ready(port)
     access = str(settings.get("access") or "private")
     domain = str(settings.get("domain") or "")
     endpoints = []
@@ -888,6 +900,8 @@ def managed_container_app_snapshot(app: str) -> dict[str, Any]:
             "sshPort",
             "serverName",
             "federation",
+            "provisioning",
+            "failedStage",
         )
         if key in settings
     }
@@ -908,7 +922,9 @@ def managed_container_app_snapshot(app: str) -> dict[str, Any]:
         "service": {
             "unit": f"docker:{definition['container']}" if installed else "",
             "active": active,
-            "status": "active" if active else "stopped" if installed else "not-installed",
+            "ready": ready,
+            "status": "active" if ready else "unhealthy" if active else "stopped" if installed else "not-installed",
+            "containerStatus": str(runtime.get("status") or ""),
             "enabled": bool(installed and settings.get("enabled", True)),
         },
         "settings": public_settings,
@@ -920,13 +936,38 @@ def managed_container_app_snapshot(app: str) -> dict[str, Any]:
     }
 
 
-def docker_container_running(name: str) -> bool:
+def docker_container_state(name: str) -> dict[str, Any]:
     if not shutil.which("docker"):
-        return False
+        return {}
     completed = run_command(
-        ["docker", "inspect", "--format", "{{.State.Running}}", name], timeout=8
+        ["docker", "inspect", "--format", "{{json .State}}", name], timeout=8
     )
-    return completed.returncode == 0 and completed.stdout.strip().lower() == "true"
+    if completed.returncode:
+        return {}
+    try:
+        state = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(state, dict):
+        return {}
+    return {
+        "running": state.get("Running") is True,
+        "restarting": state.get("Restarting") is True,
+        "status": str(state.get("Status") or ""),
+    }
+
+
+def managed_http_ready(port: int) -> bool:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+    try:
+        connection.request("GET", "/")
+        response = connection.getresponse()
+        response.read(1024)
+        return response.status < 500
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
 
 
 def sqlite_table_has_rows(database: Path, table: str) -> bool:
@@ -1154,7 +1195,7 @@ def normalize_container_app_settings(app: str, settings: dict[str, Any]) -> dict
     admin_user = normalize_app_username(settings.get("adminUser"))
     normalized["adminUser"] = admin_user
     password = str(settings.get("adminPassword") or "")
-    if password:
+    if password and app != "forgejo":
         if not 12 <= len(password) <= 1024 or any(character in password for character in "\r\n\0"):
             raise ControlHelperError("Administrator password must be 12 to 1024 characters")
         normalized["adminPassword"] = password

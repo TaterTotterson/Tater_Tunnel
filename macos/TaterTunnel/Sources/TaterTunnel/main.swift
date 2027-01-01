@@ -142,7 +142,17 @@ private final class HomeAgentManager {
     }
 
     func openUI() {
-        NSWorkspace.shared.open(webURL)
+        let keyFile = stateDir.appendingPathComponent("dashboard-key")
+        guard let key = try? String(contentsOf: keyFile, encoding: .ascii).trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty,
+              var url = URLComponents(url: webURL, resolvingAgainstBaseURL: false) else {
+            NSWorkspace.shared.open(webURL)
+            return
+        }
+        url.fragment = "dashboard-key=\(key)"
+        if let authorizedURL = url.url {
+            NSWorkspace.shared.open(authorizedURL)
+        }
     }
 
     func openLogsFolder() {
